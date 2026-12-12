@@ -31,6 +31,11 @@
 // Version 3.5.1 - bugfix: warning 'State ... _str not found' (e.g. livedata.tasks.timestamp_str) in IObSetState: the
 //                 human readable date state (<field>_str) is now created if it does not exist yet, e.g. when the
 //                 timestamp value was outside the valid range before (new gateway firmware)
+// Version 3.5.2 - setState rate monitor: the script counts its own setState/createState calls in a sliding 60 s window
+//                 and reads maxSetStatePerMinute of the JavaScript adapter instance. The adapter stops a script that
+//                 exceeds this limit in 2 consecutive minutes - the script now warns before (>= 80 % of the limit)
+//               - new datapoints status.local.setStatesLastMinute (current value) and
+//                 status.local.setStatesLastMinutePeak (maximum since script start)
 // -------------------------------------------------------------------------------------------------------------------
 // Note: extracted values are in milliWatt (1/1000 W), so a value of 1000 equals 1 Watt
 
@@ -78,6 +83,44 @@ const MAX_CONSECUTIVE_ERRORS = 3; // Number of consecutive errors before marking
 const REQUEST_TIMEOUT_MS = 10000; // Timeout for HTTP requests in milliseconds (10 sec)
 let dpPrefix = '0_userdata.0.enphase.local.'; // Prefix for ioBroker datapoints
 const dpStatusPath = '0_userdata.0.enphase.status.local.'; // datapoint path for the status of the polling
+// setState rate monitor: the JavaScript adapter stops a script that calls setState more than maxSetStatePerMinute times
+// per minute in 2 consecutive minutes. The calls are counted in a sliding 60 s window (one bucket per second).
+const SETSTATE_WARN_RATIO = 0.8; // warn at 80 % of the limit
+const SETSTATE_CHECK_MS = 10000; // check interval
+const SETSTATE_GRACE_MS = 90000; // no warning in the start phase (the adapter tolerates one minute above the limit)
+const SETSTATE_WARN_REPEAT_MS = 3600000; // repeat the warning at most once per hour
+const setStateBuckets = new Array(60).fill(0);
+let setStateLastSec = Math.floor(Date.now() / 1000);
+let setStateLimit = 1000; // maxSetStatePerMinute of the JavaScript adapter (read from the instance object)
+let setStatePeak = 0; // maximum of calls in 60 s since script start
+let setStateLastWarn = 0;
+const setStateMonitorStart = Date.now();
+let setStateMonitorTimer = null; // timer of the monitor (cleared in stopMyScript)
+function rotateSetStateBuckets() {
+   const sec = Math.floor(Date.now() / 1000);
+   const steps = Math.min(sec - setStateLastSec, 60);
+   for (let i = 1; i <= steps; i++) setStateBuckets[(setStateLastSec + i) % 60] = 0; // clear expired seconds
+   setStateLastSec = sec;
+   return sec;
+}
+/** Counts one setState/createState call (the adapter counts every call, also if the value is unchanged). */
+function countSetState() {
+   setStateBuckets[rotateSetStateBuckets() % 60]++;
+}
+/** setState/createState with counting - used for all cyclic writes. */
+function setStateC(id, val, ack) {
+   countSetState();
+   setState(id, val, ack);
+}
+function createStateC(id, val, force, common) {
+   countSetState();
+   createState(id, val, force, common);
+}
+/** Number of counted calls in the last 60 s. */
+function setStatesLastMinute() {
+   rotateSetStateBuckets();
+   return setStateBuckets.reduce((a, b) => a + b, 0);
+}
 // credentials for enphase IQ Gateway
 const dpBasicConfigPath = '0_userdata.0.enphase.config.local.'; // datapoint path to store the values
 const dpCredentialsPath = dpBasicConfigPath + 'credentials.'; // datapoint path to store user credentials
@@ -195,6 +238,8 @@ async function ensureStatusStates() {
       ['gatewayOffline', { type: 'boolean', role: 'indicator', def: false, desc: 'True while the gateway offline detection is active' }, false],
       ['consecutiveErrors', { type: 'number', role: 'value', def: 0, desc: 'Consecutive cycles with errors' }, 0],
       ['pendingJobs', { type: 'number', role: 'value', def: 0, desc: 'Number of waiting one-time and event jobs' }, 0],
+      ['setStatesLastMinute', { type: 'number', role: 'value', def: 0, desc: 'setState calls of this script in the last 60 s (limit: maxSetStatePerMinute of the JavaScript adapter)' }, 0],
+      ['setStatesLastMinutePeak', { type: 'number', role: 'value', def: 0, desc: 'Maximum of setState calls in 60 s since script start' }, 0],
    ];
    for (const level of POLLING_LEVELS) {
       const p = level + '.';
@@ -386,6 +431,9 @@ function stopMyScript() {
    try {
       if (dispatcherTimer) clearInterval(dispatcherTimer);
    } catch (error) {}
+   try {
+      if (setStateMonitorTimer) clearInterval(setStateMonitorTimer);
+   } catch (error) {}
    stopScript(); // stop script
 }
 
@@ -551,9 +599,9 @@ async function IObSetState(id, obj, debug = 0) {
    if (obj === null || obj === undefined) {
       if (debug > 1) log('Writing null/undefined object for id: ' + id, 'info');
       if (existsState(id)) {
-         setState(id, null, true);
+         setStateC(id, null, true);
       } else {
-         createState(id, null, false, { type: 'mixed', read: true, write: true });
+         createStateC(id, null, false, { type: 'mixed', read: true, write: true });
       }
       return;
    }
@@ -575,11 +623,11 @@ async function IObSetState(id, obj, debug = 0) {
             if (typeof value === 'string' || value instanceof String) {
                // value is a string
                if (debug > 1) log('Updating string state: ' + id + '.' + attr + ' with value: ' + value, 'info');
-               setState(id + '.' + attr, value, true);
+               setStateC(id + '.' + attr, value, true);
             } else if (typeof value === 'boolean') {
                // value is a boolean
                if (debug > 1) log('Updating boolean state: ' + id + '.' + attr + ' with value: ' + value, 'info');
-               setState(id + '.' + attr, value, true);
+               setStateC(id + '.' + attr, value, true);
             } else {
                // It is a number or date
                if (
@@ -599,19 +647,19 @@ async function IObSetState(id, obj, debug = 0) {
                            formatDate(value, 'TT.MM.JJJJ SS:mm:ss'),
                         'info'
                      );
-                  setState(id + '.' + attr, value, true); // unix timestamp
+                  setStateC(id + '.' + attr, value, true); // unix timestamp
                   // human readable date; _str state may not exist yet (e.g. value was outside the valid timestamp range before) -> create it
                   const strId = id + '.' + attr + '_str';
                   const strVal = formatDate(value, 'TT.MM.JJJJ SS:mm:ss');
                   if (existsState(strId)) {
-                     setState(strId, strVal, true);
+                     setStateC(strId, strVal, true);
                   } else {
-                     createState(strId, strVal, false, { type: 'string', read: true, write: true });
+                     createStateC(strId, strVal, false, { type: 'string', read: true, write: true });
                   }
                } else {
                   // value is a number
                   if (debug > 1) log('Updating number state: ' + id + '.' + attr + ' with value: ' + value, 'info');
-                  setState(id + '.' + attr, Number(value), true);
+                  setStateC(id + '.' + attr, Number(value), true);
                }
             }
          } else {
@@ -619,11 +667,11 @@ async function IObSetState(id, obj, debug = 0) {
             if (typeof value === 'string' || value instanceof String) {
                // value is a string
                if (debug > 1) log('Creating string state: ' + id + '.' + attr + ' with value: ' + value, 'info');
-               createState(id + '.' + attr, value, false, { type: 'string', read: true, write: true });
+               createStateC(id + '.' + attr, value, false, { type: 'string', read: true, write: true });
             } else if (typeof value === 'boolean') {
                // value is a boolean
                if (debug > 1) log('Creating boolean state: ' + id + '.' + attr + ' with value: ' + value, 'info');
-               createState(id + '.' + attr, value, false, { type: 'boolean', read: true, write: true });
+               createStateC(id + '.' + attr, value, false, { type: 'boolean', read: true, write: true });
             } else {
                // It is a number or date
                if (
@@ -643,8 +691,8 @@ async function IObSetState(id, obj, debug = 0) {
                            formatDate(value, 'TT.MM.JJJJ SS:mm:ss'),
                         'info'
                      );
-                  createState(id + '.' + attr, value, false, { type: 'number', read: true, write: true });
-                  createState(id + '.' + attr + '_str', formatDate(value, 'TT.MM.JJJJ SS:mm:ss'), false, {
+                  createStateC(id + '.' + attr, value, false, { type: 'number', read: true, write: true });
+                  createStateC(id + '.' + attr + '_str', formatDate(value, 'TT.MM.JJJJ SS:mm:ss'), false, {
                      type: 'string',
                      read: true,
                      write: true,
@@ -652,7 +700,7 @@ async function IObSetState(id, obj, debug = 0) {
                } else {
                   // value is a number
                   if (debug > 1) log('Creating number state: ' + id + '.' + attr + ' with value: ' + value, 'info');
-                  createState(id + '.' + attr, value, false, { type: 'number', read: true, write: true }); // type set to 'number'; change to 'mixed' if mixed types are expected
+                  createStateC(id + '.' + attr, value, false, { type: 'number', read: true, write: true }); // type set to 'number'; change to 'mixed' if mixed types are expected
                }
             }
          }
@@ -1162,7 +1210,7 @@ function dueCycle() {
 function setStatus(name, value) {
    if (statusCache[name] === value) return;
    statusCache[name] = value;
-   setState(dpStatusPath + name, value, true);
+   setStateC(dpStatusPath + name, value, true);
 }
 /** Writes the status datapoints after a job. */
 function writeStatus(job, startedAt, durationMs, lagMs, errors) {
@@ -1207,6 +1255,37 @@ async function dispatcherTick() {
    }
 }
 dispatcherTimer = setInterval(dispatcherTick, DISPATCH_TICK_MS);
+
+// -------------------------------------------------------------------------------------------------------------------
+// setState rate monitor
+// -------------------------------------------------------------------------------------------------------------------
+// Writes the status datapoints and warns if the script gets close to maxSetStatePerMinute of the JavaScript adapter
+// -------------------------------------------------------------------------------------------------------------------
+async function setStateMonitorTick() {
+   try {
+      const obj = await getObjectAsync('system.adapter.javascript.' + instance);
+      setStateLimit = parseInt(obj && obj.native && obj.native.maxSetStatePerMinute, 10) || 1000; // adapter default 1000
+   } catch (err) {
+      // keep the last known limit
+   }
+   const used = setStatesLastMinute();
+   if (used > setStatePeak) setStatePeak = used;
+   setStatus('setStatesLastMinute', used);
+   setStatus('setStatesLastMinutePeak', setStatePeak);
+   if (Date.now() - setStateMonitorStart < SETSTATE_GRACE_MS) return;
+   if (used > setStateLimit * SETSTATE_WARN_RATIO && Date.now() - setStateLastWarn > SETSTATE_WARN_REPEAT_MS) {
+      setStateLastWarn = Date.now();
+      const recommended = Math.ceil((setStatePeak * 1.5) / 500) * 500;
+      log(
+         '⚠️ ' + used + ' setState calls in the last 60 s, the limit of the JavaScript adapter is ' + setStateLimit +
+            '. If the limit is exceeded in 2 consecutive minutes the adapter stops this script. ' +
+            'Please increase maxSetStatePerMinute in the settings of the instance javascript.' + instance +
+            ' (suggestion: ' + recommended + ').',
+         'warn'
+      );
+   }
+}
+setStateMonitorTimer = setInterval(setStateMonitorTick, SETSTATE_CHECK_MS);
 
 // -------------------------------------------------------------------------------------------------------------------
 // automatic sc stream update
