@@ -28,6 +28,9 @@
 //                 executes exactly one job at a time (OneConnect, Issue #42)
 //               - polling intervals in seconds instead of minutes + seconds (Issue #43)
 //               - configuration is validated at start (abort with error message), changes at runtime need a restart
+// Version 3.5.1 - bugfix: warning 'State ... _str not found' (e.g. livedata.tasks.timestamp_str) in IObSetState: the
+//                 human readable date state (<field>_str) is now created if it does not exist yet, e.g. when the
+//                 timestamp value was outside the valid range before (new gateway firmware)
 // -------------------------------------------------------------------------------------------------------------------
 // Note: extracted values are in milliWatt (1/1000 W), so a value of 1000 equals 1 Watt
 
@@ -597,7 +600,14 @@ async function IObSetState(id, obj, debug = 0) {
                         'info'
                      );
                   setState(id + '.' + attr, value, true); // unix timestamp
-                  setState(id + '.' + attr + '_str', formatDate(value, 'TT.MM.JJJJ SS:mm:ss'), true); // human readable date
+                  // human readable date; _str state may not exist yet (e.g. value was outside the valid timestamp range before) -> create it
+                  const strId = id + '.' + attr + '_str';
+                  const strVal = formatDate(value, 'TT.MM.JJJJ SS:mm:ss');
+                  if (existsState(strId)) {
+                     setState(strId, strVal, true);
+                  } else {
+                     createState(strId, strVal, false, { type: 'string', read: true, write: true });
+                  }
                } else {
                   // value is a number
                   if (debug > 1) log('Updating number state: ' + id + '.' + attr + ' with value: ' + value, 'info');
