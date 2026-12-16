@@ -36,6 +36,14 @@
 //                 exceeds this limit in 2 consecutive minutes - the script now warns before (>= 80 % of the limit)
 //               - new datapoints status.local.setStatesLastMinute (current value) and
 //                 status.local.setStatesLastMinutePeak (maximum since script start)
+// Version 3.5.4 - token self-healing: an HTTP 401 / "unauthorized" response of the gateway is now a failed request
+//                 (before: counted as success with empty data, so an expired token was only replaced at midnight)
+//                 and starts a token renewal at the Enphase cloud (at most once per 10 min, outside the dispatcher)
+//               - if the gateway still rejects the token after 3 renewals, an error message tells the user what to
+//                 check and to stop and start the script (repeated at most once per hour)
+//               - new status datapoint status.local.tokenRenewalAttempts (renewals since the last accepted response)
+//               - timeout of 15 s for the requests to the Enphase cloud (token renewal could hang before)
+//               - error messages of the gateway requests contain the requested endpoint (path)
 // -------------------------------------------------------------------------------------------------------------------
 // Note: extracted values are in milliWatt (1/1000 W), so a value of 1000 equals 1 Watt
 
@@ -81,6 +89,16 @@ let gatewayOffline = false; // True when gateway is detected as offline/rebootin
 let lastCycleErrors; // failed requests of the last executed cycle (undefined if the cycle did not run) - for status datapoints
 const MAX_CONSECUTIVE_ERRORS = 3; // Number of consecutive errors before marking gateway as offline
 const REQUEST_TIMEOUT_MS = 10000; // Timeout for HTTP requests in milliseconds (10 sec)
+// token self-healing after an HTTP 401 of the gateway
+const TOKEN_RENEWAL_COOLDOWN_MS = 600000; // at most one token renewal every 10 min after a 401
+const TOKEN_RENEWAL_MAX_ATTEMPTS = 3; // renewals without success before the user gets the restart instruction
+const TOKEN_ERROR_REPEAT_MS = 3600000; // repeat the restart instruction at most once per hour
+const ENLIGHTEN_TIMEOUT_MS = 15000; // timeout of the requests to the Enphase cloud (token renewal)
+let lastTokenRenewal = 0; // time of the last token renewal (ms, 0 = none yet)
+let tokenRenewalRunning = false; // true while a token renewal is running
+let tokenRenewalAttempts = 0; // renewals after a 401 since the last response accepted by the gateway
+let lastTokenRenewalOk = null; // result of the last renewal (true / false / null = none yet)
+let lastTokenErrorLog = 0; // time of the last restart instruction (ms)
 let dpPrefix = '0_userdata.0.enphase.local.'; // Prefix for ioBroker datapoints
 const dpStatusPath = '0_userdata.0.enphase.status.local.'; // datapoint path for the status of the polling
 // setState rate monitor: the JavaScript adapter stops a script that calls setState more than maxSetStatePerMinute times
@@ -237,6 +255,7 @@ async function ensureStatusStates() {
    const defs = [
       ['gatewayOffline', { type: 'boolean', role: 'indicator', def: false, desc: 'True while the gateway offline detection is active' }, false],
       ['consecutiveErrors', { type: 'number', role: 'value', def: 0, desc: 'Consecutive cycles with errors' }, 0],
+      ['tokenRenewalAttempts', { type: 'number', role: 'value', def: 0, desc: 'Token renewals after HTTP 401 since the last response accepted by the gateway (> 3: self-healing failed, see log)' }, 0],
       ['pendingJobs', { type: 'number', role: 'value', def: 0, desc: 'Number of waiting one-time and event jobs' }, 0],
       ['setStatesLastMinute', { type: 'number', role: 'value', def: 0, desc: 'setState calls of this script in the last 60 s (limit: maxSetStatePerMinute of the JavaScript adapter)' }, 0],
       ['setStatesLastMinutePeak', { type: 'number', role: 'value', def: 0, desc: 'Maximum of setState calls in 60 s since script start' }, 0],
@@ -485,6 +504,9 @@ if (debug > 0) log('All mandatory variables are set. Proceeding', 'info');
 // Check if initial Envoy bearer token needs to be requested from Enphase server
 if (bearer_token == '') {
    bearer_token = await renewEnvoyToken(envoy_username, envoy_password, envoy_serial_no, debug);
+   if (bearer_token == '') {
+      log('⚠️ No token received at script start – the script retries automatically as soon as the gateway rejects a request (HTTP 401)', 'warn');
+   }
 }
 
 // -------------------------------------------------------------------------------------------------------------------
@@ -537,6 +559,7 @@ async function renewEnvoyToken(envoy_username, envoy_password, envoy_serial_no, 
       const loginResponse = await fetch('https://enlighten.enphaseenergy.com/login/login.json', {
          method: 'POST',
          body: loginData,
+         timeout: ENLIGHTEN_TIMEOUT_MS, // node-fetch v2: abort if the Enphase cloud does not answer
          headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
          },
@@ -559,6 +582,7 @@ async function renewEnvoyToken(envoy_username, envoy_password, envoy_serial_no, 
       const tokenResponse = await fetch('https://entrez.enphaseenergy.com/tokens', {
          method: 'POST',
          body: JSON.stringify(tokenData),
+         timeout: ENLIGHTEN_TIMEOUT_MS, // node-fetch v2: abort if the Enphase cloud does not answer
          headers: {
             'Content-Type': 'application/json',
          },
@@ -731,6 +755,13 @@ function httpsRequestAsyncGet(options) {
             data += chunk;
          });
          res.on('end', () => {
+            if (res.statusCode === 401) {
+               // token rejected by the gateway -> failed request, starts the token self-healing
+               const err = new Error('HTTP 401 Unauthorized - token invalid or expired');
+               err.unauthorized = true;
+               reject(err);
+               return;
+            }
             resolve(data);
          });
       });
@@ -752,6 +783,13 @@ function httpsRequestAsyncPost(options) {
             data += chunk;
          });
          res.on('end', () => {
+            if (res.statusCode === 401) {
+               // token rejected by the gateway -> failed request, starts the token self-healing
+               const err = new Error('HTTP 401 Unauthorized - token invalid or expired');
+               err.unauthorized = true;
+               reject(err);
+               return;
+            }
             resolve(data);
          });
       });
@@ -824,22 +862,25 @@ async function GetEnvoyData(envoy_ip, envoy_path, bearer_token, log_msg, debug =
       if (debug > 1) log('Query local Envoy IP: ' + envoy_ip, 'info');
       if (debug > 2) log('Response from local Envoy: ' + response, 'info');
       if (isHtmlError(response)) {
-        log('Error querying local Envoy at IP ' + envoy_ip + ': response is HTML error page - not JSON', 'error');
+        log('Error querying local Envoy at IP ' + envoy_ip + ' (' + envoy_path + '): response is HTML error page - not JSON', 'error');
         log('Response: ' + escapeHtml(response), 'error');
-        jsonData = {};
+        if (response.toLowerCase().includes('unauthorized')) requestTokenRenewal(envoy_path);
+        return false; // V3.5.3a: an error page is a failed request (before: {} was counted as success)
       } else {
          jsonData = JSON.parse(response);
       }
    } catch (error) {
+      if (error && error.unauthorized) requestTokenRenewal(envoy_path); // HTTP 401 -> token self-healing
       // Network error (timeout, connection refused, gateway reboot, etc.)
       // State management (consecutiveErrors, gatewayOffline) is handled at cycle level by updateGatewayState()
       if (!gatewayOffline) {
-         log('⚠️ Error querying gateway at IP ' + envoy_ip + ': ' + escapeHtml(error instanceof Error ? error.message : String(error)), 'error');
+         log('⚠️ Error querying gateway at IP ' + envoy_ip + ' (' + envoy_path + '): ' + escapeHtml(error instanceof Error ? error.message : String(error)), 'error');
       }
       return false;
    }
 
    try {
+      tokenAccepted(); // valid JSON response = token accepted by the gateway
       http_resp_json = JSON.stringify(jsonData, null, 2);
       if (debug > 2) log('JSON data to be processed: ' + JSON.stringify(jsonData), 'info');
       if (debug > 1) log(log_msg + 'ok', 'info');
@@ -876,21 +917,24 @@ async function PostEnvoyData(envoy_ip, envoy_path, bearer_token, log_msg, debug 
       if (debug > 1) log('Query local Envoy IP: ' + envoy_ip, 'info');
       if (debug > 2) log('Response from local Envoy: ' + response, 'info');
       if (isHtmlError(response)) {
-        log('Error querying local Envoy at IP ' + envoy_ip + ': response is HTML error page - not JSON', 'error');
+        log('Error querying local Envoy at IP ' + envoy_ip + ' (' + envoy_path + '): response is HTML error page - not JSON', 'error');
         log('Response: ' + escapeHtml(response), 'error');
-        jsonData = {};
+        if (response.toLowerCase().includes('unauthorized')) requestTokenRenewal(envoy_path);
+        return false; // V3.5.3a: an error page is a failed request (before: {} was counted as success)
       } else {
          jsonData = JSON.parse(response);
       }
    } catch (error) {
+      if (error && error.unauthorized) requestTokenRenewal(envoy_path); // HTTP 401 -> token self-healing
       // Network error – state management handled at cycle level by updateGatewayState()
       if (!gatewayOffline) {
-         log('⚠️ Error querying gateway at IP ' + envoy_ip + ': ' + escapeHtml(error instanceof Error ? error.message : String(error)), 'error');
+         log('⚠️ Error querying gateway at IP ' + envoy_ip + ' (' + envoy_path + '): ' + escapeHtml(error instanceof Error ? error.message : String(error)), 'error');
       }
       return false;
    }
 
    try {
+      tokenAccepted(); // valid JSON response = token accepted by the gateway
       http_resp_json = JSON.stringify(jsonData, null, 2);
       if (debug > 2) log('JSON data to be processed: ' + JSON.stringify(jsonData), 'info');
       if (debug > 1) log(log_msg + 'ok', 'info');
@@ -947,7 +991,11 @@ function updateGatewayState(cycleErrors) {
       error_cnt++;
       if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS && !gatewayOffline) {
          gatewayOffline = true;
-         log('⚠️ Gateway ' + envoy_ip + ' appears to be offline or rebooting – error logging suppressed until recovery.', 'warn');
+         if (tokenRenewalAttempts > 0) {
+            log('⚠️ Gateway ' + envoy_ip + ' rejects the token (HTTP 401) – polling paused, the token renewal continues (self-healing), error logging suppressed until recovery.', 'warn');
+         } else {
+            log('⚠️ Gateway ' + envoy_ip + ' appears to be offline or rebooting – error logging suppressed until recovery.', 'warn');
+         }
       }
    }
 }
@@ -976,24 +1024,94 @@ async function probeGateway() {
       const responseStr = String(response);
       if (isHtmlError(responseStr)) {
          // A 401/Unauthorized HTML response may indicate an expired token rather than an
-         // offline gateway. Attempt token renewal now so the next probe uses a fresh token.
+         // offline gateway -> common token self-healing (cooldown, restart instruction)
          if (responseStr.toLowerCase().includes('unauthorized') || responseStr.toLowerCase().includes('401')) {
-            log('⚠️ Probe received 401 – token may have expired. Attempting renewal.', 'warn');
-            const newToken = await renewEnvoyToken(envoy_username, envoy_password, envoy_serial_no, debug);
-            if (newToken) {
-               bearer_token = newToken;
-               log('✅ Token renewed during offline probe – will retry on next probe cycle.', 'info');
-            } else {
-               log('⚠️ Token renewal failed during probe – will retry at next scheduled renewal.', 'warn');
-            }
+            requestTokenRenewal('probe ' + ivp_production_v1);
          }
          return false;
       }
       JSON.parse(responseStr); // Valid JSON = service is up and responding
+      tokenAccepted();
       return true;
    } catch (error) {
+      if (error && error.unauthorized) requestTokenRenewal('probe ' + ivp_production_v1); // HTTP 401
       return false; // Service still not responding
    }
+}
+// -------------------------------------------------------------------------------------------------------------------
+// token self-healing (V3.5.3a)
+// -------------------------------------------------------------------------------------------------------------------
+// A request answered with HTTP 401 (or an "unauthorized" error page) starts a token renewal at the Enphase cloud.
+// The renewal runs outside the dispatcher: it does not use the connection to the gateway (OneConnect) and does not
+// block the gateway jobs. The new token is used from the next request on. If the gateway still rejects the token
+// after TOKEN_RENEWAL_MAX_ATTEMPTS renewals, the user gets an error message with the restart instruction.
+// -------------------------------------------------------------------------------------------------------------------
+/**
+ * Requests a token renewal after a 401 (at most once per TOKEN_RENEWAL_COOLDOWN_MS).
+ * @param {string} source - endpoint that answered with 401 (for the log)
+ */
+function requestTokenRenewal(source) {
+   if (!tokenRenewalRunning && tokenRenewalAttempts >= TOKEN_RENEWAL_MAX_ATTEMPTS) logTokenFailure(source);
+   if (tokenRenewalRunning || Date.now() - lastTokenRenewal < TOKEN_RENEWAL_COOLDOWN_MS) return;
+   tokenRenewalRunning = true;
+   lastTokenRenewal = Date.now();
+   tokenRenewalAttempts++;
+   const attemptText =
+      tokenRenewalAttempts <= TOKEN_RENEWAL_MAX_ATTEMPTS
+         ? 'attempt ' + tokenRenewalAttempts + ' of ' + TOKEN_RENEWAL_MAX_ATTEMPTS
+         : 'attempt ' + tokenRenewalAttempts + ', self-healing failed so far - see the error message';
+   log('⚠️ Gateway rejected the token (HTTP 401 at ' + source + ') – requesting a new token from the Enphase cloud (' + attemptText + ')', 'warn');
+   renewEnvoyToken(envoy_username, envoy_password, envoy_serial_no, debug)
+      .then((newToken) => {
+         lastTokenRenewalOk = !!newToken;
+         if (newToken) {
+            bearer_token = newToken;
+            log('✅ New token received from the Enphase cloud – it is used from the next request on', 'info');
+         } else {
+            log('⚠️ Token renewal failed – next attempt in ' + TOKEN_RENEWAL_COOLDOWN_MS / 60000 + ' min at the earliest', 'warn');
+         }
+      })
+      .catch((err) => {
+         lastTokenRenewalOk = false;
+         log('⚠️ Token renewal failed: ' + (err instanceof Error ? err.message : String(err)), 'warn');
+      })
+      .finally(() => {
+         tokenRenewalRunning = false;
+      });
+}
+/** Called after every response accepted by the gateway: ends the self-healing. */
+function tokenAccepted() {
+   if (tokenRenewalAttempts === 0) return;
+   log('✅ Gateway ' + envoy_ip + ' accepts the token again – token self-healing successful', 'info');
+   tokenRenewalAttempts = 0;
+   lastTokenErrorLog = 0;
+}
+/**
+ * Error message if the self-healing failed: what the user should check and that the script has to be restarted.
+ * Repeated at most once per TOKEN_ERROR_REPEAT_MS.
+ * @param {string} source - endpoint that answered with 401
+ */
+function logTokenFailure(source) {
+   if (Date.now() - lastTokenErrorLog < TOKEN_ERROR_REPEAT_MS) return;
+   lastTokenErrorLog = Date.now();
+   const cause =
+      lastTokenRenewalOk === false
+         ? 'Cause: the last token renewal at the Enphase cloud failed (see the messages "Error token renewal" above).'
+         : 'Cause: the Enphase cloud issued a new token, but the gateway rejects it as well (wrong serial number or gateway not linked to this account?).';
+   log(
+      [
+         '❌ Token self-healing failed: the gateway ' + envoy_ip + ' still rejects the token (HTTP 401 at ' + source + ') after ' +
+            tokenRenewalAttempts + ' automatic renewals.',
+         cause,
+         'Please do the following:',
+         '1. Check the credentials in ' + dpCredentialsPath + ' (username, password, serial_no = 12 digit serial number of THIS gateway, gateway_ip).',
+         '2. Check that you can log in at https://enlighten.enphaseenergy.com - the Enphase cloud may be disturbed.',
+         '3. STOP and START this script in the JavaScript editor. The credentials are only read at the start, and at the start the',
+         '   script requests a new token. If bearer_token is set to a fixed token in the section USER INPUT, set it to \'\' first.',
+         'Until then the script keeps trying every ' + TOKEN_RENEWAL_COOLDOWN_MS / 60000 + ' min; this message is repeated at most once per hour.',
+      ].join('\n'),
+      'error'
+   );
 }
 // single requests of data (job "startup-eh_devs" of the dispatcher, runs once as the first job)
 async function runStartup() {
@@ -1222,6 +1340,7 @@ function writeStatus(job, startedAt, durationMs, lagMs, errors) {
    }
    setStatus('gatewayOffline', gatewayOffline);
    setStatus('consecutiveErrors', consecutiveErrors);
+   setStatus('tokenRenewalAttempts', tokenRenewalAttempts);
    setStatus('pendingJobs', jobQueue.length);
 }
 async function dispatcherTick() {
@@ -1328,12 +1447,20 @@ on(
 // Periodic token renewal. Default: Daily at midnight. Adjust as needed.
 // -------------------------------------------------------------------------------------------------------------------
 const tokenRenewalSchedule = schedule('0 0 0 * * *', async () => {
+   if (tokenRenewalRunning) return; // a renewal after a 401 is already running
    if (debug > 0) log('Automatic token renewal started', 'info');
-   const newToken = await renewEnvoyToken(envoy_username, envoy_password, envoy_serial_no, debug);
-   if (newToken) {
-      bearer_token = newToken;
-      if (debug > 0) log('Token renewal successful.', 'info');
-   } else {
-      log('⚠️ Token renewal failed – keeping existing token. Will retry at next scheduled renewal.', 'warn');
+   tokenRenewalRunning = true;
+   try {
+      const newToken = await renewEnvoyToken(envoy_username, envoy_password, envoy_serial_no, debug);
+      lastTokenRenewal = Date.now();
+      lastTokenRenewalOk = !!newToken;
+      if (newToken) {
+         bearer_token = newToken;
+         if (debug > 0) log('Token renewal successful.', 'info');
+      } else {
+         log('⚠️ Token renewal failed – keeping existing token. Will retry at next scheduled renewal.', 'warn');
+      }
+   } finally {
+      tokenRenewalRunning = false;
    }
 });
