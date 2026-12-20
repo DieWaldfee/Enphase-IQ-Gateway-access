@@ -119,6 +119,9 @@
 // Version 3.6.8 - new status datapoint status.local.lastUpdate.livedata (unix time in ms): written after every successful livedata
 //                 request when all meter values are stored; trigger for enphase_summary.js (V1.2.2) and shows how old the
 //                 power values are
+// Version 3.6.9 - an attribute with an EMPTY name in a gateway answer (e.g. below livedata.dry_contacts) is skipped without a warning;
+//                 at log level 1 or higher it is reported once as info with its value. A name that is empty only after cleaning
+//                 (it had characters, but none is allowed) is still a warning
 // Note: extracted values are in milliWatt (1/1000 W), so a value of 1000 equals 1 Watt
 
 // Import required modules
@@ -146,7 +149,7 @@ let debug = 0; // Log level (0=normal, 1=info, 2=advanced, 3=debug) - set by the
 let bearer_token = ''; // Add existing Envoy token (optional, default='') will be created automatically if empty
 
 // script version - shown in the start message
-const SCRIPT_VERSION = 'V3.6.8';
+const SCRIPT_VERSION = 'V3.6.9';
 
 // -------------------------------------------------------------------------------------------------------------------
 // initialization of variables
@@ -290,6 +293,10 @@ function warnOnce(key, text) {
    if (warnedKeys.has(key)) return;
    warnedKeys.add(key);
    log(text, 'warn');
+}
+/** Current log level (the parameter `debug` of IObSetState/IObSetAttr hides the global variable and is 0 in the calls). */
+function logLevel() {
+   return debug;
 }
 /** Shortens a text to one line (for log lines). */
 function shortText(text, max = 200) {
@@ -879,7 +886,17 @@ async function IObSetAttr(id, i, value, debug = 0) {
       let attr = i.replace(/[^a-zA-Z0-9._-]+/g, ''); // Clean attribute name to avoid issues in IOBroker
       attr = attr.replace(/\.{2,}/g, '.').replace(/^\.+|\.+$/g, ''); // no empty path segments
       if (!attr) {
-         warnOnce('empty:' + id + '.' + i, 'Attribute name "' + i + '" below ' + id + ' is empty after cleaning - skipped');
+         if (String(i).trim() === '') {
+            // the gateway sends an attribute without a name (e.g. below livedata.dry_contacts): nothing to store, no warning;
+            // log level 1: one info per path with the value
+            const emptyKey = 'emptyname:' + id;
+            if (logLevel() > 0 && !warnedKeys.has(emptyKey)) {
+               warnedKeys.add(emptyKey);
+               log('Attribute with an empty name below ' + id + ' is skipped (value: ' + shortText(JSON.stringify(value)) + ')', 'info');
+            }
+         } else {
+            warnOnce('empty:' + id + '.' + i, 'Attribute name "' + i + '" below ' + id + ' is empty after cleaning - skipped');
+         }
          return;
       }
 
