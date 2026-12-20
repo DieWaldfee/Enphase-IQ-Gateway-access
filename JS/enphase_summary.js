@@ -13,6 +13,58 @@
  * Debug logging is available at multiple verbosity levels.
  */
 
+// ---------------------------------------------------------------------------------------------------
+// Version history
+// Version 1.1.0 - corrections of wrong values
+//               - year change: the monthly values of the current year are now reset after they were copied to last year
+//                 (before: the wrong datapoint ..._lastYear below sumValues.energy.month was set to 0, so the monthly values of
+//                 the new year were added to the values of the old year)
+//               - histValues.solarChargeEnergy_15min / _1h are reset like the other history values (before: growing forever)
+//               - sumValues.energy.solarChargeEnergyEstimated gets a daily reset and the value ..._yesterday
+//               - time differences between two updates that are longer than 5 minutes (script restart, gateway outage) or not
+//                 known are no longer used to calculate energies (before: current power x outage time)
+//               - self consumption power can no longer become negative (battery feeds into the grid)
+//               - start values of summary.SoC (was NaN) and summary.lifedataState (was always false) corrected
+//               - variables declared (no implicit global variables)
+// Version 1.2.0 - robustness
+//               - several systems: the search of the cloud devices (inverters, batteries, gateways) started with the wrong index
+//                 for the second and every further system
+//               - missing phase values (single phase system): 0 is used and reported once instead of an error at every update
+//               - unknown devices: no NaN in number datapoints (id, systemID), battery 'active' is a boolean
+//               - old devices: local inverters/batteries that were not updated for 1 h are marked (<serial>.stale), their
+//                 production is 0 and a battery is no longer part of total_capacity_Wh; new datapoint summary.lastUpdate
+//               - powerSummary writes a datapoint only if its value changed or after 5 minutes at the latest (less setState load)
+//               - the charge/discharge time handler and the device triggers also work at the first start; every 5 minutes the
+//                 devices are searched again (new devices need no restart)
+//               - summary functions run one after the other (no parallel read-modify-write of sums)
+// Version 1.2.1 - battery and power flow
+//               - self consumption power is limited to the consumption (before: the PV power that charged the battery was
+//                 counted as self consumption, autarky up to 400 %); autarky is limited to 100 %. Values of selfConsumption*
+//                 and autarky* that were summed up before this version on days with battery charging are too high
+//               - new datapoint powerflow.gridCharging (true while the battery is charged from the grid, see powerflow.gridChargePower)
+//               - the warning "device not updated" is logged once per device (and an info when the device is updated again)
+// Version 1.2.2 - coupling to the reading of the local script (needs enphase_local.js V3.6.8)
+//               - the power flow is calculated when the local script has stored all livedata (datapoint
+//                 status.local.lastUpdate.livedata) and not when the grid meter value is written; the time between two
+//                 calculations is the difference of this trigger. Without the datapoint (older local script) the grid meter is
+//                 used as before
+//               - limit for a time gap (outage) and for old meter values: max(5 min, 2.5 x highPollingIntervalSec) instead of
+//                 a fixed 5 minutes (before: no energies at all with an interval above 5 min)
+//               - limit for old devices (stale): max(1 h, 2 x lowPollingIntervalSec)
+//               - powerflow.gridCharging is set to false by the 5-minute job if no new livedata arrives (gateway outage)
+// Version 1.2.4 - accuracy of the energy sums
+//               - the estimated energies (sumValues.energy.*Estimated) and histValues.*_15min / _1h are stored with 0.001 Wh
+//                 instead of 0.1 Wh: every step was rounded and the rest was lost (-4 % at 100 W, -10 % at 40 W, -0.4 % at 1 kW);
+//                 sums of earlier days stay as they are
+//               - the daily autarky (sumValues.energy.autarkyEnergyEstimated) is limited to 100 %
+// Version 1.2.5 - the limit for old devices (stale) is max(1 h, 2 x medPollingIntervalSec): the inverter and battery data are
+//                 read in the med cycle of the local script (V1.2.2 used the low interval by mistake)
+// Daily jobs run at 23:55 and not at 00:00: at midnight no solar yield is to be expected, and the shifted time spreads the
+// write operations (daily reset of the energy values, monthly and yearly sums) away from the jobs at 00:00 (max. values,
+// history values, new year). Energy that is produced between 23:55 and 00:00 counts for the next day.
+// ---------------------------------------------------------------------------------------------------
+const SCRIPT_VERSION = 'V1.2.5';
+
 //---------------------------------------------------------------------------------------------------
 // Configuration
 //---------------------------------------------------------------------------------------------------
@@ -47,6 +99,126 @@ const dst_inverter = dst_summary + 'inverters';
 let dst_inverter_trigger = ''; //will be set later to summary.inverters.<first inverter>.production
 const dst_battery = dst_summary + 'battery';
 const dst_gateway = dst_summary + 'gateway';
+const MAX_INTERVAL_MS = 300000; // minimum of the limit for time differences between two updates (5 min), see maxIntervalMs()
+const rss_poll = rss_base_path + 'config.local.polling.';
+const rss_lastUpdate = rss_base_path + 'status.local.lastUpdate.livedata'; // trigger of enphase_local.js V3.6.8: livedata stored
+/** Reads a polling interval (s) of the local script; 0 if unknown. */
+function pollSec(level) {
+   const id = rss_poll + level + 'PollingIntervalSec';
+   const v = existsState(id) ? Number(getState(id).val) : 0;
+   return Number.isFinite(v) && v > 0 ? v : 0;
+}
+/** Time differences above this value (script restart, gateway outage) are not used for energies: max(5 min, 2.5 x high interval). */
+function maxIntervalMs() {
+   return Math.max(MAX_INTERVAL_MS, 2.5 * pollSec('high') * 1000);
+}
+log('Enphase Summary script ' + SCRIPT_VERSION + ' started', 'info');
+
+const STALE_MS = 3600000; // minimum of the time after which local devices (inverter, battery) are marked as stale (1 h), see staleMs()
+/** Stale limit: max(1 h, 2 x med interval of the local script) - inverter and battery data are read in the med cycle. */
+function staleMs() {
+   return Math.max(STALE_MS, 2 * pollSec('med') * 1000);
+}
+const staleLogged = new Set(); // devices for which the stale warning was already logged
+/** Logs a stale device once (warn) and its return (info); key = device type + serial number. */
+function logStaleOnce(key, stale, textStale, textBack) {
+   if (stale) {
+      if (!staleLogged.has(key)) {
+         staleLogged.add(key);
+         log(textStale, 'warn');
+      }
+   } else if (staleLogged.delete(key)) {
+      log(textBack, 'info');
+   }
+}
+/** Rounds an energy sum to 0.001 Wh. The sums are read back from the datapoint and added up, so a coarser rounding (0.1 Wh) loses
+ *  the part of every step that is below the resolution (-4 % at 100 W, -10 % at 40 W with a 30 s interval). */
+function round3(x) {
+   return Math.round(x * 1000) / 1000;
+}
+const UNCHANGED_REFRESH_MS = 300000; // powerSummary: an unchanged value is written again after this time (5 min)
+/** Runs functions one after the other (no parallel read-modify-write of the sums). */
+const sumLock = {
+   chain: Promise.resolve(),
+   run(fn) {
+      const p = this.chain.then(fn);
+      this.chain = p.catch((e) => log('Error in summary job: ' + (e instanceof Error ? e.message : String(e)), 'error'));
+      return this.chain;
+   },
+};
+/** Wraps an async function: a call during a run is not parallel, it repeats the run once after it. */
+function serialized(fn) {
+   let running = false;
+   let again = false;
+   return async function () {
+      if (running) {
+         again = true;
+         return;
+      }
+      running = true;
+      try {
+         do {
+            again = false;
+            try {
+               await fn();
+            } catch (e) {
+               log('Error in ' + fn.name + ': ' + (e instanceof Error ? e.message : String(e)), 'error');
+            }
+         } while (again);
+      } finally {
+         running = false;
+      }
+   };
+}
+const missingReported = new Set();
+/** Number of a state; 0 (and one info) if the state is missing, e.g. phases of a single phase system. */
+function readNum(id) {
+   if (!existsState(id)) {
+      if (!missingReported.has(id)) {
+         missingReported.add(id);
+         log(`State ${id} not found - 0 is used (e.g. single phase system)`, 'info');
+      }
+      return 0;
+   }
+   return numOrZero(getState(id).val);
+}
+/** Like ensureStateAsync, but an unchanged value is not written again before UNCHANGED_REFRESH_MS. */
+async function ensureStateChanged(id, value, options) {
+   if (existsState(id) && !id.endsWith('storage.total.activePower_total')) {
+      // (storage.total.activePower_total triggers the charge/discharge time: written at every update)
+      const st = getState(id);
+      if (st && st.val === value && Date.now() - st.ts < UNCHANGED_REFRESH_MS) return;
+   }
+   return ensureStateAsync(id, value, options);
+}
+/** Number or 0 (NaN, null, text such as 'unknown'). */
+function numOrZero(v) {
+   const n = Number(v);
+   return Number.isFinite(n) ? n : 0;
+}
+/**
+ * Time (ms) between the two last values of a state change. 0 if the previous value is unknown or if the time is longer than
+ * MAX_INTERVAL_MS (script restart, gateway outage): the power of now must not be multiplied with the outage time.
+ */
+function intervalMs(obj) {
+   let act = 0;
+   let old = 0;
+   if (obj && obj.id === rss_lastUpdate) {
+      // trigger of the local script: the value is the time of the reading
+      act = Number(obj.state ? obj.state.val : 0);
+      old = Number(obj.oldState ? obj.oldState.val : 0);
+   } else {
+      act = obj && obj.state ? obj.state.ts : 0;
+      old = obj && obj.oldState ? obj.oldState.ts : 0;
+   }
+   const diff = act - old;
+   const limit = maxIntervalMs();
+   if (!(old > 0) || !(diff > 0) || diff > limit) {
+      if (debug > 0) log(`Time difference ${diff} ms is not used to calculate energies (unknown or longer than ${limit / 1000} s)`, 'info');
+      return 0;
+   }
+   return diff;
+}
 
 // ---------------------------------------------------------------------------------------------------
 // Ensure summary base path exists - helper functions
@@ -132,7 +304,7 @@ async function getFirstLedStatus() {
  * - Generates detailed debug logs depending on the global `debug` level.
  */
 if (existsState(rss_SoC)) {
-   ensureStateAsync(dst_SoC, Number(getState(rss_SoC)), {
+   ensureStateAsync(dst_SoC, numOrZero(getState(rss_SoC).val), {
       read: true,
       write: false,
       type: 'number',
@@ -202,7 +374,7 @@ if (existsState(rss_SoC)) {
  * @constant {string} dst_sc_stream - ID of the target summary state that mirrors the connection status.
  */
 if (existsState(rss_sc_stream)) {
-   ensureStateAsync(dst_sc_stream, getState(rss_sc_stream) == 'enabled', {
+   ensureStateAsync(dst_sc_stream, getState(rss_sc_stream).val == 'enabled', {
       read: true,
       write: true,
       type: 'boolean',
@@ -267,7 +439,7 @@ async function waitForState(id, interval = 500, maxAttempts = 20) {
  * @function inverterSummary
  * @returns {Promise<void>} Resolves when all inverter data has been processed and summary states created.
  */
-async function inverterSummary() {
+async function inverterSummaryRun() {
    let micro_production = [];
    let inverter = [];
    let notDoneYet = true;
@@ -288,7 +460,17 @@ async function inverterSummary() {
                if (debug > 1)
                   log(`Inverter ID ${i} serial number state exists but lastReportWatts state is missing`, 'info');
             }
-            micro_production.push({ serialNumber: serial, lastReportWatts: lastReportWatts });
+            const tsState = existsState(rss_inverter + '.' + i + '.lastReportWatts')
+               ? getState(rss_inverter + '.' + i + '.lastReportWatts')
+               : getState(rss_inverter + '.' + i + '.serialNumber');
+            const stale = !tsState || !(Date.now() - tsState.ts < staleMs());
+            logStaleOnce(
+               'inv:' + serial,
+               stale,
+               `Inverter ${serial} was not updated for more than ${Math.round(staleMs() / 60000)} min - production 0, marked as stale`,
+               `Inverter ${serial} is updated again`
+            );
+            micro_production.push({ serialNumber: serial, lastReportWatts: numOrZero(lastReportWatts), stale: stale });
             inverter.push(serial);
             if (debug > 2)
                log(`Inverter ID ${i} has serial number ${serial}, lastReportWatts: ${lastReportWatts}`, 'info');
@@ -344,6 +526,8 @@ async function inverterSummary() {
    }
    if (debug > 1) log('Systems known from Array: ' + JSON.stringify(systems), 'info');
    for (let system in systems) {
+      i = 0; // every system starts with the first device
+      notDoneYet = true;
       if (debug > 2) log('System ID:' + systems[system], 'info');
       if (existsState(rss_cloud + 'Systems.System_' + systems[system] + '.devices.devices.micros.0.status')) {
          if (debug > 1) log(`Inverters found for system ${systems[system]}`, 'info');
@@ -414,7 +598,8 @@ async function inverterSummary() {
          // If status is found, write to summary
          summary_inverter.push({
             serialNumber: prod.serialNumber,
-            production: prod.lastReportWatts,
+            production: prod.stale ? 0 : prod.lastReportWatts,
+            stale: prod.stale,
             status: status.status,
             active: status.active,
             id: status.id,
@@ -423,7 +608,8 @@ async function inverterSummary() {
       } else {
          summary_inverter.push({
             serialNumber: prod.serialNumber,
-            production: prod.lastReportWatts,
+            production: prod.stale ? 0 : prod.lastReportWatts,
+            stale: prod.stale,
             status: 'unknown',
             active: false,
             id: 'unknown',
@@ -434,7 +620,7 @@ async function inverterSummary() {
    if (debug > 2) log(`Summary inverter data: ${JSON.stringify(summary_inverter)}`, 'info');
    // write summary inverter data to ioBroker datapoints
    //list of inverters in summary
-   ensureStateAsync(dst_inverter + '.inverter_list', JSON.stringify(inverter), {
+   await ensureStateAsync(dst_inverter + '.inverter_list', JSON.stringify(inverter), {
       read: true,
       write: false,
       type: 'string',
@@ -445,7 +631,7 @@ async function inverterSummary() {
    //data for each inverter in summary
    for (let inv of summary_inverter) {
       //serial number
-      ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.serialNumber', String(inv.serialNumber), {
+      await ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.serialNumber', String(inv.serialNumber), {
          read: true,
          write: false,
          type: 'string',
@@ -454,7 +640,7 @@ async function inverterSummary() {
          desc: 'serial number of the inverter',
       });
       //production data
-      ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.production', Number(inv.production), {
+      await ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.production', numOrZero(inv.production), {
          read: true,
          write: false,
          type: 'number',
@@ -464,7 +650,7 @@ async function inverterSummary() {
          desc: 'production data of the inverter',
       });
       // active state
-      ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.active', inv.active, {
+      await ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.active', inv.active, {
          read: true,
          write: false,
          type: 'boolean',
@@ -473,7 +659,7 @@ async function inverterSummary() {
          desc: 'active state of the inverter',
       });
       // inverters id
-      ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.id', Number(inv.id), {
+      await ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.id', numOrZero(inv.id), {
          read: true,
          write: false,
          type: 'number',
@@ -482,7 +668,7 @@ async function inverterSummary() {
          desc: 'id of the inverter',
       });
       // system owns the inverter
-      ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.systemID', Number(inv.systemID), {
+      await ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.systemID', numOrZero(inv.systemID), {
          read: true,
          write: false,
          type: 'number',
@@ -497,7 +683,7 @@ async function inverterSummary() {
       } else {
          switchState = false;
       }
-      ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.status', switchState, {
+      await ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.status', switchState, {
          read: true,
          write: true,
          type: 'boolean',
@@ -505,7 +691,15 @@ async function inverterSummary() {
          def: false,
          desc: 'Status switch of the inverter (true=normal, false=error)',
       });
-      ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.statusText', inv.status, {
+      await ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.stale', inv.stale === true, {
+         read: true,
+         write: false,
+         type: 'boolean',
+         role: 'indicator',
+         def: false,
+         desc: 'true: the local data of this inverter were not updated for more than 1 h (production is set to 0)',
+      });
+      await ensureStateAsync(dst_inverter + '.' + inv.serialNumber + '.statusText', inv.status, {
          read: true,
          write: false,
          type: 'string',
@@ -528,6 +722,7 @@ async function inverterSummary() {
  * @function monitorInverterProduction
  * @returns {Promise<void>} Resolves after the initial inverter summary is created and monitoring is active.
  */
+const inverterSummary = serialized(inverterSummaryRun);
 await inverterSummary(); //initial run
 if (existsState(rss_inverter + '.0.serialNumber')) {
    if (debug > 1) log(`Monitoring inverter production at ${rss_inverter} and updating ${dst_inverter} now`, 'info');
@@ -565,8 +760,8 @@ async function powerSummary(id) {
       if (existsState(rss_livedata + '.meters.' + String(id) + '.agg_p_mw')) {
          //total: read and calculate data and convert to W, VA, VAR
          //total: read and calculate data and convert to W, VA, VAR
-         let activePower = getState(rss_livedata + '.meters.' + String(id) + '.agg_p_mw').val / 1000;
-         let apparentPower = getState(rss_livedata + '.meters.' + String(id) + '.agg_s_mva').val / 1000;
+         let activePower = readNum(rss_livedata + '.meters.' + String(id) + '.agg_p_mw') / 1000;
+         let apparentPower = readNum(rss_livedata + '.meters.' + String(id) + '.agg_s_mva') / 1000;
          let reactivePower = apparentPower * apparentPower - activePower * activePower;
          if (reactivePower >= 0) {
             reactivePower = Math.sqrt(reactivePower);
@@ -586,7 +781,7 @@ async function powerSummary(id) {
             }
          }
          //total: write data to summary
-         ensureStateAsync(dst_summary + String(id) + '.total.activePower_total', Math.round(activePower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.total.activePower_total', Math.round(activePower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -596,7 +791,7 @@ async function powerSummary(id) {
             desc: 'Active Power (P) in W',
          });
          if (id == 'pv') {
-            ensureStateAsync(
+            ensureStateChanged(
                dst_summary + String(id) + '.total.activePower_total_mod',
                Math.round(activePowerMod * 10) / 10,
                {
@@ -610,7 +805,7 @@ async function powerSummary(id) {
                }
             );
          }
-         ensureStateAsync(
+         ensureStateChanged(
             dst_summary + String(id) + '.total.apparentPower_total',
             Math.round(apparentPower * 10) / 10,
             {
@@ -623,7 +818,7 @@ async function powerSummary(id) {
                desc: 'Apparent Power (S) in VA',
             }
          );
-         ensureStateAsync(
+         ensureStateChanged(
             dst_summary + String(id) + '.total.reactivePower_total',
             Math.round(reactivePower * 10) / 10,
             {
@@ -637,8 +832,8 @@ async function powerSummary(id) {
             }
          );
          // L1 (Phase A): read and calculate data and convert to W, VA, VAR
-         activePower = getState(rss_livedata + '.meters.' + String(id) + '.agg_p_ph_a_mw').val / 1000;
-         apparentPower = getState(rss_livedata + '.meters.' + String(id) + '.agg_s_ph_a_mva').val / 1000;
+         activePower = readNum(rss_livedata + '.meters.' + String(id) + '.agg_p_ph_a_mw') / 1000;
+         apparentPower = readNum(rss_livedata + '.meters.' + String(id) + '.agg_s_ph_a_mva') / 1000;
          reactivePower = apparentPower * apparentPower - activePower * activePower;
          if (reactivePower >= 0) {
             reactivePower = Math.sqrt(reactivePower);
@@ -657,7 +852,7 @@ async function powerSummary(id) {
             }
          }
          //L1 (Phase A): write data to summary
-         ensureStateAsync(dst_summary + String(id) + '.L1.activePower_L1', Math.round(activePower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L1.activePower_L1', Math.round(activePower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -667,7 +862,7 @@ async function powerSummary(id) {
             desc: 'Active Power (P) in W',
          });
          if (id == 'pv') {
-            ensureStateAsync(
+            ensureStateChanged(
                dst_summary + String(id) + '.L1.activePower_L1_mod',
                Math.round(activePowerMod * 10) / 10,
                {
@@ -681,7 +876,7 @@ async function powerSummary(id) {
                }
             );
          }
-         ensureStateAsync(dst_summary + String(id) + '.L1.apparentPower_L1', Math.round(apparentPower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L1.apparentPower_L1', Math.round(apparentPower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -690,7 +885,7 @@ async function powerSummary(id) {
             def: 0,
             desc: 'Apparent Power (S) in VA',
          });
-         ensureStateAsync(dst_summary + String(id) + '.L1.reactivePower_L1', Math.round(reactivePower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L1.reactivePower_L1', Math.round(reactivePower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -700,8 +895,8 @@ async function powerSummary(id) {
             desc: 'Reactive Power (Q) in VAR',
          });
          // L2 (Phase B): read and calculate data and convert to W, VA, VAR
-         activePower = getState(rss_livedata + '.meters.' + String(id) + '.agg_p_ph_b_mw').val / 1000;
-         apparentPower = getState(rss_livedata + '.meters.' + String(id) + '.agg_s_ph_b_mva').val / 1000;
+         activePower = readNum(rss_livedata + '.meters.' + String(id) + '.agg_p_ph_b_mw') / 1000;
+         apparentPower = readNum(rss_livedata + '.meters.' + String(id) + '.agg_s_ph_b_mva') / 1000;
          reactivePower = apparentPower * apparentPower - activePower * activePower;
          if (reactivePower >= 0) {
             reactivePower = Math.sqrt(reactivePower);
@@ -720,7 +915,7 @@ async function powerSummary(id) {
             }
          }
          //L2 (Phase B): write data to summary
-         ensureStateAsync(dst_summary + String(id) + '.L2.activePower_L2', Math.round(activePower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L2.activePower_L2', Math.round(activePower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -730,7 +925,7 @@ async function powerSummary(id) {
             desc: 'Active Power (P) in W',
          });
          if (id == 'pv') {
-            ensureStateAsync(
+            ensureStateChanged(
                dst_summary + String(id) + '.L2.activePower_L2_mod',
                Math.round(activePowerMod * 10) / 10,
                {
@@ -744,7 +939,7 @@ async function powerSummary(id) {
                }
             );
          }
-         ensureStateAsync(dst_summary + String(id) + '.L2.apparentPower_L2', Math.round(apparentPower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L2.apparentPower_L2', Math.round(apparentPower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -753,7 +948,7 @@ async function powerSummary(id) {
             def: 0,
             desc: 'Apparent Power (S) in VA',
          });
-         ensureStateAsync(dst_summary + String(id) + '.L2.reactivePower_L2', Math.round(reactivePower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L2.reactivePower_L2', Math.round(reactivePower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -763,8 +958,8 @@ async function powerSummary(id) {
             desc: 'Reactive Power (Q) in VAR',
          });
          // L3 (Phase C): read and calculate data and convert to W, VA, VAR
-         activePower = getState(rss_livedata + '.meters.' + String(id) + '.agg_p_ph_c_mw').val / 1000;
-         apparentPower = getState(rss_livedata + '.meters.' + String(id) + '.agg_s_ph_c_mva').val / 1000;
+         activePower = readNum(rss_livedata + '.meters.' + String(id) + '.agg_p_ph_c_mw') / 1000;
+         apparentPower = readNum(rss_livedata + '.meters.' + String(id) + '.agg_s_ph_c_mva') / 1000;
          reactivePower = apparentPower * apparentPower - activePower * activePower;
          if (reactivePower >= 0) {
             reactivePower = Math.sqrt(reactivePower);
@@ -783,7 +978,7 @@ async function powerSummary(id) {
             }
          }
          //L3 (Phase C): write data to summary
-         ensureStateAsync(dst_summary + String(id) + '.L3.activePower_L3', Math.round(activePower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L3.activePower_L3', Math.round(activePower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -793,7 +988,7 @@ async function powerSummary(id) {
             desc: 'Active Power (P) in W',
          });
          if (id == 'pv') {
-            ensureStateAsync(
+            ensureStateChanged(
                dst_summary + String(id) + '.L3.activePower_L3_mod',
                Math.round(activePowerMod * 10) / 10,
                {
@@ -807,7 +1002,7 @@ async function powerSummary(id) {
                }
             );
          }
-         ensureStateAsync(dst_summary + String(id) + '.L3.apparentPower_L3', Math.round(apparentPower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L3.apparentPower_L3', Math.round(apparentPower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -816,7 +1011,7 @@ async function powerSummary(id) {
             def: 0,
             desc: 'Apparent Power (S) in VA',
          });
-         ensureStateAsync(dst_summary + String(id) + '.L3.reactivePower_L3', Math.round(reactivePower * 10) / 10, {
+         ensureStateChanged(dst_summary + String(id) + '.L3.reactivePower_L3', Math.round(reactivePower * 10) / 10, {
             read: true,
             write: false,
             type: 'number',
@@ -848,6 +1043,14 @@ if (existsState(rss_power_trigger)) {
          powerSummary('storage');
          powerSummary('grid');
          powerSummary('pv');
+         ensureStateAsync(dst_summary + 'lastUpdate', Date.now(), {
+            read: true,
+            write: false,
+            type: 'number',
+            role: 'value.time',
+            def: 0,
+            desc: 'Time of the last power update of the summary (unix time in ms)',
+         });
       }, 500);
       if (debug > 2) log(`Power updated for ids: load, storage, grid, pv`, 'info');
    });
@@ -876,7 +1079,7 @@ if (existsState(rss_power_trigger)) {
  * @returns {Promise<void>} Resolves when all summary states have been updated.
  *
  */
-async function batterySummary() {
+async function batterySummaryRun() {
    let battery = [];
    let battery_sn = [];
    let notDoneYet = true;
@@ -913,7 +1116,17 @@ async function batterySummary() {
                if (debug > 1)
                   log(`Battery ID ${i} serial number state exists but encharge_capacity state is missing`, 'info');
             }
-            totalBatteryCapacity += encharge_capacity;
+            const tsBat = existsState(rss_battery + '.' + i + '.percentFull')
+               ? getState(rss_battery + '.' + i + '.percentFull')
+               : getState(rss_battery + '.' + i + '.serial_num');
+            const stale = !tsBat || !(Date.now() - tsBat.ts < staleMs());
+            logStaleOnce(
+               'bat:' + serial,
+               stale,
+               `Battery ${serial} was not updated for more than ${Math.round(staleMs() / 60000)} min - marked as stale, not part of the total capacity`,
+               `Battery ${serial} is updated again`
+            );
+            if (!stale) totalBatteryCapacity += numOrZero(encharge_capacity);
             let led_status = 0;
             if (existsState(rss_battery + '.' + i + '.led_status')) {
                led_status = getState(rss_battery + '.' + i + '.led_status').val;
@@ -926,6 +1139,7 @@ async function batterySummary() {
                temperature: temperature,
                encharge_capacity: encharge_capacity,
                led_status: led_status,
+               stale: stale,
             });
             battery_sn.push(serial);
             if (debug > 2)
@@ -985,6 +1199,8 @@ async function batterySummary() {
    }
    if (debug > 1) log('Systems known from Array: ' + JSON.stringify(systems), 'info');
    for (let system in systems) {
+      i = 0; // every system starts with the first device
+      notDoneYet = true;
       if (debug > 2) log('System ID:' + systems[system], 'info');
       if (existsState(rss_cloud + 'Systems.System_' + systems[system] + '.devices.devices.encharges.0.status')) {
          if (debug > 1) log(`Battery found for system ${systems[system]}`, 'info');
@@ -1066,6 +1282,7 @@ async function batterySummary() {
             temperature: prod.temperature,
             capacity: prod.encharge_capacity,
             led_status: prod.led_status,
+            stale: prod.stale,
             status: status.status,
             active: status.active,
             id: status.id,
@@ -1078,8 +1295,9 @@ async function batterySummary() {
             temperature: prod.temperature,
             capacity: prod.encharge_capacity,
             led_status: prod.led_status,
+            stale: prod.stale,
             status: 'unknown',
-            active: 0,
+            active: false,
             id: 'unknown',
             systemID: 'unknown',
          });
@@ -1088,7 +1306,7 @@ async function batterySummary() {
    if (debug > 2) log(`Summary battery data: ${JSON.stringify(summary_battery)}`, 'info');
    // write summary battery data to ioBroker datapoints
    //list of batteries in summary
-   ensureStateAsync(dst_battery + '.battery_list', JSON.stringify(battery_sn), {
+   await ensureStateAsync(dst_battery + '.battery_list', JSON.stringify(battery_sn), {
       read: true,
       write: false,
       type: 'string',
@@ -1097,7 +1315,7 @@ async function batterySummary() {
       desc: 'List of battery serial numbers found (may include local and cloud sources, JSON string)',
    });
    //total capacity of all batteries
-   ensureStateAsync(dst_battery + '.total_capacity_Wh', Number(totalBatteryCapacity), {
+   await ensureStateAsync(dst_battery + '.total_capacity_Wh', Number(totalBatteryCapacity), {
       read: true,
       write: false,
       type: 'number',
@@ -1109,7 +1327,7 @@ async function batterySummary() {
    //data for each battery in summary
    for (let bat of summary_battery) {
       //serial number
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.serialNumber', String(bat.serialNumber), {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.serialNumber', String(bat.serialNumber), {
          read: true,
          write: false,
          type: 'string',
@@ -1118,7 +1336,7 @@ async function batterySummary() {
          desc: 'serial number of the battery',
       });
       //temperature data
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.temperature', Number(bat.temperature), {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.temperature', numOrZero(bat.temperature), {
          read: true,
          write: false,
          type: 'number',
@@ -1128,7 +1346,7 @@ async function batterySummary() {
          desc: 'temperature data of the battery',
       });
       //capacity data
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.capacity', Number(bat.capacity), {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.capacity', numOrZero(bat.capacity), {
          read: true,
          write: false,
          type: 'number',
@@ -1138,7 +1356,7 @@ async function batterySummary() {
          desc: 'capacity data of the battery',
       });
       //led status data
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.led_status', String(bat.led_status), {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.led_status', String(bat.led_status), {
          read: true,
          write: false,
          type: 'string',
@@ -1147,7 +1365,7 @@ async function batterySummary() {
          desc: 'LED status of the battery',
       });
       //percent full data
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.percentFull', Number(bat.percentFull), {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.percentFull', numOrZero(bat.percentFull), {
          read: true,
          write: false,
          type: 'number',
@@ -1157,7 +1375,7 @@ async function batterySummary() {
          desc: 'percent full data of the battery',
       });
       // active state
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.active', bat.active, {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.active', bat.active, {
          read: true,
          write: false,
          type: 'boolean',
@@ -1166,7 +1384,7 @@ async function batterySummary() {
          desc: 'active state of the battery',
       });
       // inverters id
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.id', Number(bat.id), {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.id', numOrZero(bat.id), {
          read: true,
          write: false,
          type: 'number',
@@ -1175,7 +1393,7 @@ async function batterySummary() {
          desc: 'id of the battery',
       });
       // system owns the battery
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.systemID', Number(bat.systemID), {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.systemID', numOrZero(bat.systemID), {
          read: true,
          write: false,
          type: 'number',
@@ -1190,7 +1408,7 @@ async function batterySummary() {
       } else {
          switchState = false;
       }
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.status', switchState, {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.status', switchState, {
          read: true,
          write: true,
          type: 'boolean',
@@ -1198,7 +1416,15 @@ async function batterySummary() {
          def: false,
          desc: 'Status switch of the battery (true=normal, false=error)',
       });
-      ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.statusText', bat.status, {
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.stale', bat.stale === true, {
+         read: true,
+         write: false,
+         type: 'boolean',
+         role: 'indicator',
+         def: false,
+         desc: 'true: the local data of this battery were not updated for more than 1 h (not part of total_capacity_Wh)',
+      });
+      await ensureStateAsync(dst_battery + '.' + bat.serialNumber + '.statusText', bat.status, {
          read: true,
          write: false,
          type: 'string',
@@ -1215,6 +1441,7 @@ async function batterySummary() {
  * - Ensures delayed execution (500 ms) to allow all battery states to update before recalculating the summary.
  * - Logs monitoring and trigger setup actions.
  */
+const batterySummary = serialized(batterySummaryRun);
 await batterySummary(); //initial run
 if (existsState(rss_battery + '.0.serial_num')) {
    if (debug > 1) log(`Monitoring battery production at ${rss_battery} and updating ${dst_battery} now`, 'info');
@@ -1242,7 +1469,7 @@ if (existsState(rss_battery + '.0.serial_num')) {
  * @async
  * @function gatewaySummary
  */
-async function gatewaySummary() {
+async function gatewaySummaryRun() {
    let notDoneYet = true;
    let i = 0;
    let status_gateway = [];
@@ -1285,6 +1512,8 @@ async function gatewaySummary() {
    }
    if (debug > 1) log('Systems known from Array: ' + JSON.stringify(systems), 'info');
    for (let system in systems) {
+      i = 0; // every system starts with the first device
+      notDoneYet = true;
       if (debug > 2) log('System ID:' + systems[system], 'info');
       if (existsState(rss_cloud + 'Systems.System_' + systems[system] + '.devices.devices.gateways.0.status')) {
          if (debug > 1) log(`Gateway found for system ${systems[system]}`, 'info');
@@ -1354,7 +1583,7 @@ async function gatewaySummary() {
    //data for each gateway in summary
    for (let gw of status_gateway) {
       //serial number
-      ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.serialNumber', String(gw.serialNumber), {
+      await ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.serialNumber', String(gw.serialNumber), {
          read: true,
          write: false,
          type: 'string',
@@ -1363,7 +1592,7 @@ async function gatewaySummary() {
          desc: 'serial number of the gateway',
       });
       // active state
-      ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.active', gw.active, {
+      await ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.active', gw.active, {
          read: true,
          write: false,
          type: 'boolean',
@@ -1372,7 +1601,7 @@ async function gatewaySummary() {
          desc: 'active state of the gateway',
       });
       // gateway id
-      ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.id', Number(gw.id), {
+      await ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.id', numOrZero(gw.id), {
          read: true,
          write: false,
          type: 'number',
@@ -1381,7 +1610,7 @@ async function gatewaySummary() {
          desc: 'id of the gateway',
       });
       // system owns the gateway
-      ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.systemID', Number(gw.systemID), {
+      await ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.systemID', numOrZero(gw.systemID), {
          read: true,
          write: false,
          type: 'number',
@@ -1396,7 +1625,7 @@ async function gatewaySummary() {
       } else {
          switchState = false;
       }
-      ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.status', switchState, {
+      await ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.status', switchState, {
          read: true,
          write: true,
          type: 'boolean',
@@ -1404,7 +1633,7 @@ async function gatewaySummary() {
          def: false,
          desc: 'Status switch of the gateway (true=normal, false=error)',
       });
-      ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.statusText', gw.status, {
+      await ensureStateAsync(dst_gateway + '.' + gw.serialNumber + '.statusText', gw.status, {
          read: true,
          write: false,
          type: 'string',
@@ -1421,6 +1650,7 @@ async function gatewaySummary() {
  * - Ensures delayed execution (500 ms) to allow all gateway states to update before recalculating.
  * - Logs monitoring actions and trigger events based on debug level.
  */
+const gatewaySummary = serialized(gatewaySummaryRun);
 await gatewaySummary(); //initial run
 if (existsState(rss_gateway_trigger)) {
    if (debug > 1) log(`Monitoring gateway and updating ${dst_gateway} now`, 'info');
@@ -1585,7 +1815,7 @@ async function calcBatteryDischargeTime(loadPower) {
  * - Uses {@link ensureStateAsync} for safe creation and updating of states.
  * - Outputs debug messages depending on the global `debug` level.
  */
-if (existsState(dst_summary + 'storage.total.activePower_total')) {
+{
    if (debug > 1) log(`Monitoring load power to recalculate battery charge/discharge time`, 'info');
    if (debug > 2) log(`Using event trigger ${dst_summary + 'storage.total.activePower_total'}`, 'info');
    on({ id: dst_summary + 'storage.total.activePower_total', change: 'any' }, async (obj) => {
@@ -2211,9 +2441,11 @@ async function pushInverterMaxProductionYesterday() {
  * @schedule 0 0 * * *
  */
 schedule('0 0 * * *', async function () {
+   await sumLock.run(async () => {
    if (debug > 1) log('Midnight reached - store yesterday max production power and reset max production power', 'info');
    await pushTotalMaxProductionYesterday();
    await pushInverterMaxProductionYesterday();
+   });
 });
 
 //---------------------------------------------------------------------------------------------------
@@ -2281,7 +2513,8 @@ on({ id: rss_PDM_p_totalEnergy, change: 'any' }, function (obj) {
  * Controlled by global debug and dst_summary.
  */
 schedule('55 23 * * *', async function () {
-   if (debug > 1) log('Midnight reached - store yesterday production energy and reset production energy', 'info');
+   await sumLock.run(async () => {
+   if (debug > 1) log('23:55 reached - store yesterday production energy and reset production energy', 'info');
    let yesterdayTotalEnergy;
    if (existsState(dst_summary + 'sumValues.energy.ProductionEnergy')) {
       yesterdayTotalEnergy = getState(dst_summary + 'sumValues.energy.ProductionEnergy').val;
@@ -2319,7 +2552,7 @@ schedule('55 23 * * *', async function () {
    } else {
       storedMonthEnergy = 0;
    }
-   maxMonthTotalEnergy = storedMonthEnergy + yesterdayTotalEnergy;
+   const maxMonthTotalEnergy = storedMonthEnergy + yesterdayTotalEnergy;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.month.ProductionEnergy_month_' + month.toString().padStart(2, '0'),
       maxMonthTotalEnergy,
@@ -2340,7 +2573,7 @@ schedule('55 23 * * *', async function () {
    } else {
       storedYearEnergy = 0;
    }
-   maxYearTotalEnergy = storedYearEnergy + yesterdayTotalEnergy;
+   const maxYearTotalEnergy = storedYearEnergy + yesterdayTotalEnergy;
    await ensureStateAsync(dst_summary + 'sumValues.energy.year.ProductionEnergy_year', maxYearTotalEnergy, {
       read: true,
       write: false,
@@ -2350,11 +2583,47 @@ schedule('55 23 * * *', async function () {
       unit: 'Wh',
       desc: 'Max. total production energy in Wh for year',
    });
+   });
 });
 
 //---------------------------------------------------------------------------------------------------
 // actual self-consumtion and autarky calculation, feedInPower and purchasedPower
 //---------------------------------------------------------------------------------------------------
+const GRID_CHARGE_ON_W = 50; // powerflow.gridCharging: switched on from this grid charge power (W) ...
+const GRID_CHARGE_OFF_W = 20; // ... and switched off below this value (hysteresis)
+let gridChargingActive = false;
+let gridChargingHits = 0; // number of calculations in a row above GRID_CHARGE_ON_W
+/**
+ * true if the livedata are current: with the trigger of the local script its value (time of the last reading) is not older than
+ * maxIntervalMs(); without it all four meter values (pv, load, grid, storage) exist and are not older than that.
+ */
+function metersFresh() {
+   const limit = maxIntervalMs();
+   if (useLastUpdate) {
+      const t = existsState(rss_lastUpdate) ? Number(getState(rss_lastUpdate).val) : 0;
+      return t > 0 && Date.now() - t < limit;
+   }
+   for (const m of ['pv', 'load', 'grid', 'storage']) {
+      const st = existsState(rss_livedata + '.meters.' + m + '.agg_p_mw') ? getState(rss_livedata + '.meters.' + m + '.agg_p_mw') : null;
+      if (!st || !(Date.now() - st.ts < limit)) return false;
+   }
+   return true;
+}
+/** Writes powerflow.gridCharging. */
+async function writeGridCharging(value) {
+   await ensureStateAsync(dst_summary + 'powerflow.gridCharging', value === true, {
+      read: true,
+      write: false,
+      type: 'boolean',
+      role: 'indicator',
+      def: false,
+      desc: 'true while the battery is charged from the grid (estimated from the power balance)',
+   });
+}
+// trigger of the power flow: the local script writes status.local.lastUpdate.livedata after it has stored all livedata
+// (enphase_local.js V3.6.8); without this datapoint the grid meter value is the trigger as before
+const useLastUpdate = existsState(rss_lastUpdate);
+log(useLastUpdate ? 'Power flow is calculated after each livedata reading of the local script' : 'Datapoint status.local.lastUpdate.livedata not found (enphase_local.js older than V3.6.8): the grid meter is the trigger of the power flow', 'info');
 /**
  * Calculates current power flows and accumulates estimated energies, then writes results to summary states.
  *
@@ -2412,6 +2681,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    let storageConsumptionEnergyEstimated = 0;
    let storageChargeEnergyEstimated = 0;
    let autarkyEnergyEstimated = 0;
+   let solarChargeEnergyEstimated = 0;
    if (existsState(rss_livedata + '.meters.pv.agg_p_mw')) {
       productionPower = getState(rss_livedata + '.meters.pv.agg_p_mw').val / 1000;
    }
@@ -2455,15 +2725,9 @@ async function calcActualPowerflow(timeDiff = 0) {
    if (debug > 1) log(`Storage Consumption Power: ${storageConsumptionPower} W`, 'info');
    if (debug > 1) log(`Storage Charge Power: ${storageChargePower} W`, 'info');
    // calculate self-consumption
-   if (feedInPower >= 0) {
-      selfConsumptionPower = productionPower - feedInPower;
-   } else {
-      if (productionPower > 0) {
-         selfConsumptionPower = productionPower;
-      } else {
-         selfConsumptionPower = 0;
-      }
-   }
+   // (feed-in can be larger than the production when the battery feeds into the grid: never negative;
+   // the PV power that charges the battery is not self consumption of the house: never more than the consumption)
+   selfConsumptionPower = Math.min(consumptionPower, Math.max(0, productionPower - feedInPower));
    if (debug > 1) log(`Self-Consumption Power: ${selfConsumptionPower} W`, 'info');
    // calculate grid consumption power
    if (consumptionPower == selfConsumptionPower) {
@@ -2489,11 +2753,28 @@ async function calcActualPowerflow(timeDiff = 0) {
       solarChargePower = 0;
    }
    if (debug > 1) log(`Solar Charge Power: ${solarChargePower} W`, 'info');
+   // grid charging indicator: on from GRID_CHARGE_ON_W in two calculations in a row, off below GRID_CHARGE_OFF_W;
+   // always off if the battery does not charge or a meter value is missing/old
+   if (!metersFresh() || storageChargePower <= 0) {
+      gridChargingActive = false;
+      gridChargingHits = 0;
+   } else if (gridChargingActive) {
+      if (gridChargePower < GRID_CHARGE_OFF_W) {
+         gridChargingActive = false;
+         gridChargingHits = 0;
+      }
+   } else if (gridChargePower >= GRID_CHARGE_ON_W) {
+      gridChargingHits++;
+      if (gridChargingHits >= 2) gridChargingActive = true;
+   } else {
+      gridChargingHits = 0;
+   }
+   if (debug > 1) log(`Grid Charging: ${gridChargingActive}`, 'info');
    // calculate autarky
    if (consumptionPower == 0) {
       autarky = 100; // no consumption -> autarky 100%; avoid division by zero
    } else {
-      autarky = ((selfConsumptionPower + storageConsumptionPower) / consumptionPower) * 100;
+      autarky = Math.min(100, ((selfConsumptionPower + storageConsumptionPower) / consumptionPower) * 100);
    }
    if (debug > 1) log(`Autarky: ${autarky} %`, 'info');
    // calculation of estimated energy values based on power and time difference timeDiffHours
@@ -2638,6 +2919,7 @@ async function calcActualPowerflow(timeDiff = 0) {
       unit: 'W',
       desc: 'Solar Charge Power in W',
    });
+   await writeGridCharging(gridChargingActive);
    await ensureStateAsync(dst_summary + 'powerflow.autarky', Math.round(autarky), {
       read: true,
       write: false,
@@ -2657,7 +2939,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    tempEnergy = tempEnergy + productionEnergyEstimated;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.productionEnergyEstimated',
-      Math.round(tempEnergy * 10) / 10,
+      round3(tempEnergy),
       {
          read: true,
          write: false,
@@ -2677,7 +2959,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    tempEnergy = tempEnergy + consumptionEnergyEstimated;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.consumptionEnergyEstimated',
-      Math.round(tempEnergy * 10) / 10,
+      round3(tempEnergy),
       {
          read: true,
          write: false,
@@ -2694,7 +2976,7 @@ async function calcActualPowerflow(timeDiff = 0) {
       tempEnergy = 0;
    }
    tempEnergy = tempEnergy + gridEnergyEstimated;
-   await ensureStateAsync(dst_summary + 'sumValues.energy.gridEnergyEstimated', Math.round(tempEnergy * 10) / 10, {
+   await ensureStateAsync(dst_summary + 'sumValues.energy.gridEnergyEstimated', round3(tempEnergy), {
       read: true,
       write: false,
       type: 'number',
@@ -2709,7 +2991,7 @@ async function calcActualPowerflow(timeDiff = 0) {
       tempEnergy = 0;
    }
    tempEnergy = tempEnergy + storageEnergyEstimated;
-   await ensureStateAsync(dst_summary + 'sumValues.energy.storageEnergyEstimated', Math.round(tempEnergy * 10) / 10, {
+   await ensureStateAsync(dst_summary + 'sumValues.energy.storageEnergyEstimated', round3(tempEnergy), {
       read: true,
       write: false,
       type: 'number',
@@ -2724,7 +3006,7 @@ async function calcActualPowerflow(timeDiff = 0) {
       tempEnergy = 0;
    }
    tempEnergy = tempEnergy + feedInEnergyEstimated;
-   await ensureStateAsync(dst_summary + 'sumValues.energy.feedInEnergyEstimated', Math.round(tempEnergy * 10) / 10, {
+   await ensureStateAsync(dst_summary + 'sumValues.energy.feedInEnergyEstimated', round3(tempEnergy), {
       read: true,
       write: false,
       type: 'number',
@@ -2739,7 +3021,7 @@ async function calcActualPowerflow(timeDiff = 0) {
       tempEnergy = 0;
    }
    tempEnergy = tempEnergy + purchasedEnergyEstimated;
-   await ensureStateAsync(dst_summary + 'sumValues.energy.purchasedEnergyEstimated', Math.round(tempEnergy * 10) / 10, {
+   await ensureStateAsync(dst_summary + 'sumValues.energy.purchasedEnergyEstimated', round3(tempEnergy), {
       read: true,
       write: false,
       type: 'number',
@@ -2757,7 +3039,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    tempEnergy = tempEnergy + selfConsumptionEnergyEstimated;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.selfConsumptionEnergyEstimated',
-      Math.round(tempEnergy * 10) / 10,
+      round3(tempEnergy),
       {
          read: true,
          write: false,
@@ -2776,7 +3058,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    tempEnergy = tempEnergy + gridConsumptionEnergyEstimated;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.gridConsumptionEnergyEstimated',
-      Math.round(tempEnergy * 10) / 10,
+      round3(tempEnergy),
       {
          read: true,
          write: false,
@@ -2795,7 +3077,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    tempEnergy = tempEnergy + gridChargeEnergyEstimated;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.gridChargeEnergyEstimated',
-      Math.round(tempEnergy * 10) / 10,
+      round3(tempEnergy),
       {
          read: true,
          write: false,
@@ -2815,7 +3097,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    tempEnergy = tempEnergy + storageConsumptionEnergyEstimated;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.storageConsumptionEnergyEstimated',
-      Math.round(tempEnergy * 10) / 10,
+      round3(tempEnergy),
       {
          read: true,
          write: false,
@@ -2834,7 +3116,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    tempEnergy = tempEnergy + storageChargeEnergyEstimated;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.storageChargeEnergyEstimated',
-      Math.round(tempEnergy * 10) / 10,
+      round3(tempEnergy),
       {
          read: true,
          write: false,
@@ -2853,7 +3135,7 @@ async function calcActualPowerflow(timeDiff = 0) {
    tempEnergy = tempEnergy + solarChargeEnergyEstimated;
    await ensureStateAsync(
       dst_summary + 'sumValues.energy.solarChargeEnergyEstimated',
-      Math.round(tempEnergy * 10) / 10,
+      round3(tempEnergy),
       {
          read: true,
          write: false,
@@ -2871,10 +3153,13 @@ async function calcActualPowerflow(timeDiff = 0) {
    if (totalconsumptionEnergyEstimated == 0) {
       autarkyEnergyEstimated = 100; // no consumption -> autarky 100%; avoid division by zero
    } else {
-      autarkyEnergyEstimated =
+      // limited to 100 %: the energy of a battery that feeds into the grid is part of the storage consumption as well
+      autarkyEnergyEstimated = Math.min(
+         100,
          ((totalselfConsumptionEnergyEstimated + totalstorageConsumptionEnergyEstimated) /
             totalconsumptionEnergyEstimated) *
-         100;
+            100
+      );
    }
    if (debug > 1) log(`Autarky (Energy Estimated): ${autarkyEnergyEstimated} %`, 'info');
    await ensureStateAsync(dst_summary + 'sumValues.energy.autarkyEnergyEstimated', Math.round(autarkyEnergyEstimated), {
@@ -2901,14 +3186,12 @@ async function calcActualPowerflow(timeDiff = 0) {
  * @param {ioBroker.State} [obj.oldState] - Previous state (uses ts).
  * @requires calcActualPowerflow
  */
-on({ id: rss_livedata + '.meters.grid.agg_p_mw', change: 'any' }, function (obj) {
-   //timeout 500ms to ensure all values are updated
-   let actTimestamp = obj.state ? obj.state.ts : 0;
-   let oldTimestamp = obj.oldState ? obj.oldState.ts : 0;
-   let timeDiff = actTimestamp - oldTimestamp;
+on({ id: useLastUpdate ? rss_lastUpdate : rss_livedata + '.meters.grid.agg_p_mw', change: 'any' }, function (obj) {
+   // short delay: the meter values were written before the trigger; the grid meter alone (fallback) needs more time for the others
+   let timeDiff = intervalMs(obj);
    setTimeout(() => {
-      calcActualPowerflow(timeDiff);
-   }, 500);
+      sumLock.run(() => calcActualPowerflow(timeDiff));
+   }, useLastUpdate ? 200 : 500);
    if (debug > 2) log(`Powerflow updated`, 'info');
 });
 /**
@@ -2924,11 +3207,13 @@ on({ id: rss_livedata + '.meters.grid.agg_p_mw', change: 'any' }, function (obj)
  * @globals dst_summary, debug
  */
 schedule('55 23 * * *', async function () {
+   await sumLock.run(async () => {
    if (debug > 1)
       log(
-         'Midnight reached - store yesterday estimated production energy and reset estimated production energy',
+         '23:55 reached - store yesterday estimated energies and reset the estimated energies',
          'info'
       );
+   let yesterdayTotalEnergy = 0;
    if (existsState(dst_summary + 'sumValues.energy.productionEnergyEstimated')) {
       yesterdayTotalEnergy = getState(dst_summary + 'sumValues.energy.productionEnergyEstimated').val;
    } else {
@@ -3198,6 +3483,29 @@ schedule('55 23 * * *', async function () {
       unit: 'Wh',
       desc: 'Storage Charge Energy in Wh based on time difference',
    });
+   if (existsState(dst_summary + 'sumValues.energy.solarChargeEnergyEstimated')) {
+      yesterdayTotalEnergy = getState(dst_summary + 'sumValues.energy.solarChargeEnergyEstimated').val;
+   } else {
+      yesterdayTotalEnergy = 0;
+   }
+   await ensureStateAsync(dst_summary + 'sumValues.energy.solarChargeEnergyEstimated_yesterday', yesterdayTotalEnergy, {
+      read: true,
+      write: false,
+      type: 'number',
+      role: 'value',
+      def: 0,
+      unit: 'Wh',
+      desc: 'Solar Charge Energy in Wh based on time difference for yesterday',
+   });
+   await ensureStateAsync(dst_summary + 'sumValues.energy.solarChargeEnergyEstimated', 0, {
+      read: true,
+      write: false,
+      type: 'number',
+      role: 'value',
+      def: 0,
+      unit: 'Wh',
+      desc: 'Solar Charge Energy in Wh based on time difference',
+   });
    let yesterdayAutarky = 0;
    if (existsState(dst_summary + 'sumValues.energy.autarkyEnergyEstimated')) {
       yesterdayAutarky = getState(dst_summary + 'sumValues.energy.autarkyEnergyEstimated').val;
@@ -3221,6 +3529,7 @@ schedule('55 23 * * *', async function () {
       def: 0,
       unit: '%',
       desc: 'Autarky in % based on estimated energy values',
+   });
    });
 });
 
@@ -3278,8 +3587,7 @@ async function CopyEnergyToLastYear(deleteAfterCopy = false) {
          await ensureStateAsync(
             dst_summary +
                'sumValues.energy.month.ProductionEnergy_month_' +
-               month.toString().padStart(2, '0') +
-               '_lastYear',
+               month.toString().padStart(2, '0'),
             0,
             {
                read: true,
@@ -3331,8 +3639,10 @@ async function CopyEnergyToLastYear(deleteAfterCopy = false) {
  * @requires CopyEnergyToLastYear
  */
 schedule('0 0 1 1 *', async function () {
+   await sumLock.run(async () => {
    if (debug > 1) log('New Year reached - copy yearly energy data to last year', 'info');
    await CopyEnergyToLastYear(true);
+   });
 });
 
 //---------------------------------------------------------------------------------------------------
@@ -3411,7 +3721,7 @@ async function createHistoryDatapoint(datapoint, datapointTarget, tag, timeDiff)
          );
       await ensureStateAsync(
          dst_summary + 'histValues.' + datapointTarget + '_15min',
-         Math.round(historyData_15min * 10) / 10,
+         round3(historyData_15min),
          {
             read: true,
             write: false,
@@ -3424,7 +3734,7 @@ async function createHistoryDatapoint(datapoint, datapointTarget, tag, timeDiff)
       );
       await ensureStateAsync(
          dst_summary + 'histValues.' + datapointTarget + '_1h',
-         Math.round(historyData_1hour * 10) / 10,
+         round3(historyData_1hour),
          {
             read: true,
             write: false,
@@ -3499,11 +3809,9 @@ async function createPowerflowHistory(timeDiff) {
  */
 on({ id: dst_summary + 'powerflow.consumptionPower', change: 'any' }, function (obj) {
    //timeout 500ms to ensure all values are updated
-   let actTimestamp = obj.state ? obj.state.ts : 0;
-   let oldTimestamp = obj.oldState ? obj.oldState.ts : 0;
-   let timeDiff = actTimestamp - oldTimestamp;
+   let timeDiff = intervalMs(obj);
    setTimeout(() => {
-      createPowerflowHistory(timeDiff);
+      sumLock.run(() => createPowerflowHistory(timeDiff));
    }, 500);
    if (debug > 2) log(`Powerflow histValues updated`, 'info');
 });
@@ -3518,6 +3826,7 @@ on({ id: dst_summary + 'powerflow.consumptionPower', change: 'any' }, function (
  * @globals dst_summary, debug
  */
 schedule('0,15,30,45 * * * *', async function () {
+   await sumLock.run(async () => {
    if (debug > 1) log('Reset 15 minutes history datapoints for powerflow', 'info');
    let datapoint = '';
    let datapoints = [
@@ -3532,6 +3841,7 @@ schedule('0,15,30,45 * * * *', async function () {
       'storageEnergy',
       'storageChargeEnergy',
       'storageConsumptionEnergy',
+      'solarChargeEnergy',
    ];
    for (let i = 0; i < datapoints.length; i++) {
       datapoint = datapoints[i];
@@ -3539,6 +3849,7 @@ schedule('0,15,30,45 * * * *', async function () {
          await ensureStateAsync(dst_summary + 'histValues.' + datapoint + '_15min', 0, {});
       }
    }
+   });
 });
 /**
  * Hourly (minute 00) reset of 1‑hour powerflow history accumulators.
@@ -3551,6 +3862,7 @@ schedule('0,15,30,45 * * * *', async function () {
  * @globals dst_summary, debug
  */
 schedule('0 * * * *', async function () {
+   await sumLock.run(async () => {
    if (debug > 1) log('Reset 1 hour history datapoints for powerflow', 'info');
    let datapoint = '';
    let datapoints = [
@@ -3565,6 +3877,7 @@ schedule('0 * * * *', async function () {
       'storageEnergy',
       'storageChargeEnergy',
       'storageConsumptionEnergy',
+      'solarChargeEnergy',
    ];
    for (let i = 0; i < datapoints.length; i++) {
       datapoint = datapoints[i];
@@ -3572,4 +3885,23 @@ schedule('0 * * * *', async function () {
          await ensureStateAsync(dst_summary + 'histValues.' + datapoint + '_1h', 0, {});
       }
    }
+   });
+});
+/**
+ * Every 5 minutes: search the devices again (new inverters, batteries, gateways need no script restart; the summary also
+ * refreshes if the event triggers of the devices did not exist at the script start).
+ */
+schedule('*/5 * * * *', async function () {
+   // no new livedata (gateway or local script stopped): the grid charging indicator must not stay true
+   await sumLock.run(async () => {
+      if (gridChargingActive && !metersFresh()) {
+         gridChargingActive = false;
+         gridChargingHits = 0;
+         log('No current livedata - powerflow.gridCharging set to false', 'warn');
+         await writeGridCharging(false);
+      }
+   });
+   await inverterSummary();
+   await batterySummary();
+   await gatewaySummary();
 });
