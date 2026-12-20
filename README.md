@@ -1,6 +1,6 @@
 # Enphase-IQ-Gateway-access and enphase-cloud-access
 
-> Proposal for the updated root `README.md` (state: enphase_local.js V3.6.8, enphase_cloud.js V3.6.7, enphase_summary.js V1.2.5).
+> Proposal for the updated root `README.md` (state: enphase_local.js V3.6.9, enphase_cloud.js V3.6.7, enphase_summary.js V1.2.5).
 > Passages marked **(please check)** could not be verified against a real system.
 
 ## Quick overview
@@ -159,6 +159,7 @@ Key points for the summary (`enphase_summary.js`):
     firmware versions); fingerprint comparison ignores colons and case; `...At` names (e.g. `lastReportAt`) count as time stamps
   * V3.6.7  datapoint `status.local.tlsChanged` (`true` while the gateway certificate differs from the stored fingerprint)
   * V3.6.8  datapoint `status.local.lastUpdate.livedata` (time of the last livedata reading, trigger of enphase_summary.js V1.2.2)
+  * V3.6.9  an attribute with an empty name in a gateway answer (e.g. below `livedata.dry_contacts`) is skipped without a warning (info with its value at log level 1)
 * **enphase_cloud.js** (own version numbers from here, **please check the wording**)
   * V3.5.5  log level in the datapoint `config.cloud.config.debug_level`: one info line per cyclic fetch (level 0), more detail
     in levels 1 to 3; a failed answer no longer overwrites existing data with `null`
