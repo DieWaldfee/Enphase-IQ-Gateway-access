@@ -1,6 +1,6 @@
 # JavaScript version for ioBroker
 
-> Proposal for the updated `JS/README.md` (state: enphase_local.js V3.6.8, enphase_cloud.js V3.6.7, enphase_summary.js V1.2.5).
+> Proposal for the updated `JS/README.md` (state: enphase_local.js V3.6.9, enphase_cloud.js V3.6.7, enphase_summary.js V1.2.5).
 > Passages marked **(please check)** come from the code or the Enphase documentation and were not verified on a real system.
 
 The folder contains three scripts for the ioBroker JavaScript adapter:
@@ -82,7 +82,7 @@ Log level: datapoint `0_userdata.0.enphase.config.local.config.debug_level` (0-3
 | 3 | debug: complete gateway answers. A warning reminds you that the log then contains serial numbers of your devices |
 
 (Earlier documentation listed "0 = none, 1 = error, 2 = info, 3 = debug" and a variable `let debug` in the script - this is not what
-the code does.) The first line after the start shows the version: `Enphase Local script V3.6.8 started (log level 0)`.
+the code does.) The first line after the start shows the version: `Enphase Local script V3.6.9 started (log level 0)`.
 
 ### How the polling works
 * One **dispatcher** ticks every second and starts **exactly one job at a time** (one connection to the gateway, the gateway
@@ -151,6 +151,9 @@ written. Datapoints are never deleted.
 **Special fields:** for every value that looks like a timestamp (number between 1,685,000,000 and 4,100,000,000) the script
 creates an additional datapoint `<name>_str` with a readable date (e.g. `livedata.tasks.timestamp_str`). Names that end in `ts` as part of a word (`...Watts`, `...Counts`) are no timestamps; `ts`, `_ts`, `...Ts` and `...At` are. The same rule applies to the cloud script (since V3.6.7). Attributes whose name looks
 like a counter (energy, power, watt, hours, lifetime, today, total, ...) are not converted, even if the value is in that range.
+Characters that are not allowed in a datapoint name are removed from the attribute names. An attribute **without a name** (the gateway sends one below
+`livedata.dry_contacts`) cannot become a datapoint and is skipped; since V3.6.9 this is no warning, at log level 1 or higher one info line per path shows the
+value. A name that has characters but none that is allowed is still reported as a warning.
 If the gateway is not reachable at the script start, the first read of `/ivp/eh/devs` (`local.eh_devs`) is repeated every 10 minutes
 (at most 4 times, same rule as the system list of the cloud script). If the system clock is set back, the polling schedule is restarted.
 
@@ -335,7 +338,7 @@ from the polling intervals, `gridCharging` is reset when no livedata arrive; V1.
 
 ## Version history of enphase_cloud.js (short)
 V3.5.5 log level datapoint; V3.5.6 - V3.6.2 stability, token handling, API limits, device interval, monthly budget;
-V3.6.3 random time offset, English log texts; V3.6.4 robust against faulty datapoints and HTML error pages; V3.6.5 HTTP 401 per endpoint, certificate fingerprint; V3.6.6 probe: 3 x 401 in a row before a token renewal; V3.6.7 status `tlsChanged`; V3.6.8 status `lastUpdate.livedata` (trigger for the summary);
+V3.6.3 random time offset, English log texts; V3.6.4 robust against faulty datapoints and HTML error pages; V3.6.5 HTTP 401 per endpoint, certificate fingerprint; V3.6.6 probe: 3 x 401 in a row before a token renewal; V3.6.7 status `tlsChanged`; V3.6.8 status `lastUpdate.livedata` (trigger for the summary); V3.6.9 attribute with an empty name is skipped without a warning;
 V3.6.5 datapoints are never deleted, `last_update`; V3.6.6 no start warning for the new `api_monthly_limit` datapoint; V3.6.7 `_str` datapoints only for time stamp values.
 The complete history is in the header of the script.
 
