@@ -77,8 +77,11 @@
 //                 equal after cleaning get the suffix _2
 // Version 3.6.6 - fix: warning "getState ... api_monthly_limit not found" at the first start after an update; every datapoint
 //                 gets its default value when it is created, checkBudget() reads the limit without a warning
+// Version 3.6.7 - the additional readable date datapoint (<name>_str) is created only for values that look like a time stamp:
+//                 value between 1,685,000,000 and 4,100,000,000 and a name that is no counter (energy, power, watt, hours, ...);
+//                 names such as time, date, ts, _at, ...Ts, ...At are always accepted (same rule as enphase_local.js V3.6.6)
 // -------------------------------------------------------------------------------------------------------------------
-const SCRIPT_VERSION = 'V3.6.6';
+const SCRIPT_VERSION = 'V3.6.7';
 
 // Loads a module without crashing the script: a missing module is reported with a hint instead of a stack trace.
 function requireModule(name, hint) {
@@ -142,6 +145,20 @@ const dbSystemIDs = dpBasicPath + 'SystemIDs'; // datapoint path to store system
 // global constants for timestamp validation
 const MIN_VALID_TIMESTAMP = 1685000000; // unix timestamp -> seconds since 1970-01-01 :: 1685000000 ≈ Juni 2023
 const MAX_VALID_TIMESTAMP = 4100000000; // unix timestamp -> seconds since 1970-01-01 :: 4100000000 ≈ Januar 2100
+const TIMESTAMP_NAME = /time|date|(^|[_.-])ts($|[_.-])|_at$|timestamp/i;
+const TIMESTAMP_CAMEL = /[a-z0-9](Ts|At)$/; // e.g. readingTs, lastReportAt (case sensitive: 'Watts', 'Counts' do not match)
+const COUNTER_NAME = /energy|lifetime|today|sevendays|counter|total|power|watt|hours|_mw|mwh|kwh|_wh|wh_/i;
+/**
+ * True if a number is a unix timestamp (seconds): valid range, and the attribute name does not look like a counter
+ * (energy, power, ...): such values can be in the same range. A name that looks like a time is always accepted.
+ */
+function isTimestampValue(attr, value) {
+   const n = Number(value);
+   if (!(new Date(value).getTime() > 0 && n > MIN_VALID_TIMESTAMP && n < MAX_VALID_TIMESTAMP)) return false;
+   const nameOnly = String(attr).replace(/lifetime/gi, ''); // ('lifetime' contains 'time')
+   if (TIMESTAMP_NAME.test(nameOnly) || TIMESTAMP_CAMEL.test(nameOnly)) return true;
+   return !COUNTER_NAME.test(attr);
+}
 
 // -----------------------------------------------------------------------------------------------------------------------------------
 // check datapoints for user credentials
@@ -909,11 +926,7 @@ async function IObSetState(id, obj, debug = 0, ctx = null) {
                setState(id + '.' + attr, value, true);
             } else {
                // It is a number or date
-               if (
-                  new Date(value).getTime() > 0 &&
-                  Number(value) > MIN_VALID_TIMESTAMP &&
-                  Number(value) < MAX_VALID_TIMESTAMP
-               ) {
+               if (isTimestampValue(attr, value)) {
                   // value is a date
                   if (debug > 2) log('Updating date state: ' + id + '.' + attr + ' with value: ' + value, 'info');
                   if (debug > 2)
@@ -953,11 +966,7 @@ async function IObSetState(id, obj, debug = 0, ctx = null) {
                createState(id + '.' + attr, value, false, { type: 'boolean', read: true, write: true });
             } else {
                // It is a number or date
-               if (
-                  new Date(value).getTime() > 0 &&
-                  Number(value) > MIN_VALID_TIMESTAMP &&
-                  Number(value) < MAX_VALID_TIMESTAMP
-               ) {
+               if (isTimestampValue(attr, value)) {
                   // value is a date
                   if (debug > 2) log('Creating date state: ' + id + '.' + attr + ' with value: ' + value, 'info');
                   if (debug > 2)
